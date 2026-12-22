@@ -31,7 +31,7 @@ sudo -i
 
 ### Шаг 2. Загрузка скрипта
 ```bash
-wget -qO /root/synobot.sh [https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh](https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh) && chmod +x /root/synobot.sh
+wget -qO /root/synobot.sh https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh && chmod +x /root/synobot.sh
 ```
 
 ### Шаг 3. Первый запуск и настройка
@@ -107,7 +107,7 @@ nohup /root/synobot.sh </dev/null >/dev/null 2>&1 &
 
 Под пользователем `root` (`sudo -i`):
 ```bash
-[ -f /var/run/synobot.pid ] && kill "$(cat /var/run/synobot.pid)" 2>/dev/null
+ -f /var/run/synobot.pid  && kill "$ cat /var/run/synobot.pid" 2>/dev/null
 pkill -f "/root/synobot.sh" 2>/dev/null
 ```
 
@@ -117,7 +117,7 @@ pkill -f "/root/synobot.sh" 2>/dev/null
 
 Под пользователем `root` (`sudo -i`):
 ```bash
-[ -f /var/run/synobot.pid ] && kill "$(cat /var/run/synobot.pid)" 2>/dev/null
+ -f /var/run/synobot.pid  && kill "$ cat /var/run/synobot.pid" 2>/dev/null
 pkill -f "/root/synobot.sh" 2>/dev/null
 rm -rf /root/synobot.sh /etc/synobot* /var/run/synobot.pid /tmp/syno_alerts
 ```
