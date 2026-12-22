@@ -88,13 +88,13 @@ wget -qO /root/synobot.sh [https://raw.githubusercontent.com/LocalHost-hub/syno_
 ### Из Telegram
 Один раз укажите ссылку на скрипт:
 ```text
-/set_repo [https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh](https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh)
+/set_repo https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh
 ```
 Далее обновляйте бота одной командой `/bot_update`.
 
 ### Через SSH (вручную)
 ```bash
-wget -qO /root/synobot.sh [https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh](https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh) && \
+wget -qO /root/synobot.sh https://raw.githubusercontent.com/LocalHost-hub/syno_bot/main/syno_bot.sh && \
 sed -i 's/\r$//' /root/synobot.sh && \
 chmod +x /root/synobot.sh && \
 bash -n /root/synobot.sh && \
