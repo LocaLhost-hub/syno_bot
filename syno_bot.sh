@@ -1,9 +1,5 @@
 #!/bin/bash
 
-# ==========================================
-# 🤖 SYNO BOT v2.4 (WireGuard + Docker Stats + /cmd + Auto-DSS + Ping Watchdog)
-# ==========================================
-
 CONFIG_FILE="/etc/synobot.conf"
 PID_FILE="/var/run/synobot.pid"
 MUTE_DIR="/etc/synobot_mute"
@@ -11,9 +7,10 @@ TUNE_FLAG="/etc/synobot_autotune.enabled"
 AUTODSS_FLAG="/etc/synobot_autodss.enabled"
 AUTODSS_LAST="/etc/synobot_autodss.last"
 PING_CONF="/etc/synobot_ping.conf"
-WG_CONTAINER="wireguard"
-WG_ROUTES_FILE="/etc/synobot_wg_routes.conf"
-WG_NAT_FLAG="/etc/synobot_wg_nat.enabled"
+AWG_CONTAINER="amneziawg"
+AWG_IFACE="awg0"
+AWG_ROUTES_FILE="/etc/synobot_awg_routes.conf"
+AWG_NAT_FLAG="/etc/synobot_awg_nat.enabled"
 SCRIPT_PATH="$(readlink -f "$0")"
 
 [ "$EUID" -ne 0 ] && echo "Запустите от root (sudo)!" && exit 1
@@ -66,26 +63,32 @@ fi
 
 source "$CONFIG_FILE"
 
-# --- ЗАЩИТА ОТ ДУБЛИРОВАНИЯ ПРОЦЕССОВ ---
-if [ -f "$PID_FILE" ]; then
-    OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
-    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
-        echo "♻️ Останавливаю предыдущий экземпляр бота (PID: $OLD_PID)..."
-        pkill -P "$OLD_PID" 2>/dev/null
-        kill "$OLD_PID" 2>/dev/null
-        sleep 2
-    fi
-fi
+kill_tree() {
+    local p="$1" skip="$2" c
+    [ "$p" = "$skip" ] && return
+    for c in $(pgrep -P "$p" 2>/dev/null); do
+        kill_tree "$c" "$skip"
+    done
+    [ "$p" != "$$" ] && kill "$p" 2>/dev/null
+}
+
+OLD_PID=$(cat "$PID_FILE" 2>/dev/null)
 echo $$ > "$PID_FILE"
+if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    echo "♻️ Останавливаю предыдущий экземпляр бота (PID: $OLD_PID)..."
+    kill_tree "$OLD_PID" "$$"
+    sleep 2
+fi
 
 cleanup() {
-    pkill -P $$ 2>/dev/null
-    rm -f "$PID_FILE"
+    local cur_pid
+    cur_pid=$(cat "$PID_FILE" 2>/dev/null)
+    kill_tree $$ "$cur_pid"
+    [ "$cur_pid" = "$$" ] && rm -f "$PID_FILE"
     exit 0
 }
 trap cleanup SIGINT SIGTERM EXIT
 
-# --- АВТОТЮНИНГ ЯДРА ---
 if [ -f "$TUNE_FLAG" ]; then
     echo "🤖 Применяю настройки ядра..."
     (
@@ -102,7 +105,6 @@ if ! command -v jq &> /dev/null; then
     wget -q -O /bin/jq https://github.com/stedolan/jq/releases/download/jq-1.6/jq-linux64 && chmod +x /bin/jq
 fi
 
-# Экранирование спецсимволов HTML для Telegram
 html_escape() {
     printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
 }
@@ -125,7 +127,6 @@ send_msg() {
             --data-urlencode "text=$text" > /dev/null
     fi
 }
-
 
 send_doc() {
     local file_path="$1"
@@ -156,7 +157,6 @@ is_muted() {
     [ -f "$MUTE_DIR/$1.muted" ]
 }
 
-# --- КЛАВИАТУРЫ ---
 KB_MAIN='{
     "keyboard": [
         [{"text": "💻 Система"}, {"text": "⚙️ Apps"}],
@@ -183,7 +183,7 @@ KB_SYSTEM='{
 KB_AUTO='{
     "keyboard": [
         [{"text": "🐳 Докер"}, {"text": "🔄 Обновить Compose"}],
-        [{"text": "🛡 WireGuard"}, {"text": "📦 Apps"}],
+        [{"text": "🛡 AmneziaWG"}, {"text": "📦 Apps"}],
         [{"text": "📥 Загрузки (Download Station)"}, {"text": "📦 Hyper Backup"}],
         [{"text": "⏱ Планировщик"}, {"text": "💻 Включить ПК"}],
         [{"text": "🗜 Дедупликация"}, {"text": "🧠 Тюнинг Ядра"}],
@@ -191,10 +191,6 @@ KB_AUTO='{
     ],
     "resize_keyboard": true
 }'
-
-# ==========================================
-# 👁 ФОНОВЫЕ МОНИТОРЫ (WATCHERS)
-# ==========================================
 
 watch_sys_logs() {
     tail -n 0 -qF /var/log/messages /var/log/synolog/synosys.log /var/log/synolog/synobackup.log 2>/dev/null | \
@@ -293,6 +289,7 @@ watch_pkg_logs() {
 watch_docker_logs() {
     command -v docker >/dev/null 2>&1 || return
     docker events --filter 'event=die' --filter 'event=start' --format '{{.Actor.Attributes.name}}|{{.Status}}' 2>/dev/null | while IFS='|' read -r name status; do
+        [ "$name" == "$AWG_CONTAINER" ] && [ "$status" == "start" ] && ( sleep 3; awg_apply_routes_and_nat ) &
         is_muted "docker" && continue
         SAFE_NAME=$(html_escape "$name")
         if [ "$status" == "start" ]; then
@@ -316,7 +313,6 @@ watch_ssh_logs() {
     done
 }
 
-
 watch_health_daemon() {
     local UPS_PREV=""
     local LAST_SSL_CHECK=0
@@ -326,7 +322,6 @@ watch_health_daemon() {
 
     while true; do
         if ! is_muted "health"; then
-            # 1. Мониторинг ИБП (UPS)
             if command -v upsc >/dev/null 2>&1; then
                 local ups_raw ups_st ups_ch ups_rt
                 ups_raw=$(upsc ups@localhost 2>/dev/null)
@@ -345,7 +340,6 @@ watch_health_daemon() {
 
             local NOW_TS=$(date +%s)
 
-            # 2. Мониторинг температуры дисков (> 50°C, не чаще 1 раза в час на диск)
             for disk in /dev/sd[a-z] /dev/sata[0-9]* /dev/nvme[0-9]n[0-9]; do
                 [ -e "$disk" ] || continue
                 [[ "$disk" == *p[0-9]* ]] && continue
@@ -366,7 +360,6 @@ watch_health_daemon() {
                 fi
             done
 
-            # 3. Мониторинг свободного места на /volume* (>= 90%, не чаще 1 раза в 6 часов)
             while read -r line; do
                 [ -z "$line" ] && continue
                 local vol pct free_sp safe_vol flag_f last_t
@@ -384,7 +377,6 @@ watch_health_daemon() {
                 fi
             done <<< "$(df -h | grep "^/dev/" | grep "/volume" | grep -vE "@|docker|snap")"
 
-            # 4. Проверка SSL сертификатов раз в 24 часа (алерт если < 14 дней)
             if [ $((NOW_TS - LAST_SSL_CHECK)) -ge 86400 ]; then
                 LAST_SSL_CHECK=$NOW_TS
                 for cert in /usr/syno/etc/certificate/_archive/*/cert.pem /usr/syno/etc/certificate/system/default/cert.pem; do
@@ -402,11 +394,10 @@ watch_health_daemon() {
                 done
             fi
 
-            # 5. Трекер смены WAN IP (раз в 5 минут)
-            if [ $((NOW_TS - LAST_WAN_CHECK)) -ge 300 ]; then
+            if ! is_muted "wan" && [ $((NOW_TS - LAST_WAN_CHECK)) -ge 300 ]; then
                 LAST_WAN_CHECK=$NOW_TS
                 local cur_wan
-                cur_wan=$(curl -s --connect-timeout 5 --max-time 10 -4 https://api.ipify.org)
+                cur_wan=$(curl -s --connect-timeout 5 --max-time 10 -4 --resolve api.ipify.org:443:172.67.74.152 https://api.ipify.org)
                 if [[ "$cur_wan" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                     if [ -n "$LAST_WAN_IP" ] && [ "$cur_wan" != "$LAST_WAN_IP" ]; then
                         send_msg "🌍 <b>СМЕНА ВНЕШНЕГО IP (WAN)!</b>"$'\n'"Старый: <code>$LAST_WAN_IP</code>"$'\n'"Новый: <code>$cur_wan</code>" ""
@@ -415,7 +406,6 @@ watch_health_daemon() {
                 fi
             fi
 
-            # 6. Проверка unhealthy Docker-контейнеров (не чаще 1 раза в час на контейнер)
             if command -v docker >/dev/null 2>&1; then
                 while read -r u_cont; do
                     [ -z "$u_cont" ] && continue
@@ -430,7 +420,6 @@ watch_health_daemon() {
                 done <<< "$(docker ps --filter 'health=unhealthy' --format '{{.Names}}' 2>/dev/null)"
             fi
 
-            # 7. Еженедельный автобэкап конфигурации DSM (.dss)
             if [ -f "$AUTODSS_FLAG" ]; then
                 local last_dss
                 last_dss=$(cat "$AUTODSS_LAST" 2>/dev/null || echo 0)
@@ -444,7 +433,6 @@ watch_health_daemon() {
                 fi
             fi
 
-            # 8. Ping Watchdog (доступность важных узлов)
             if [ -s "$PING_CONF" ]; then
                 while IFS='|' read -r p_ip p_name; do
                     [ -z "$p_ip" ] && continue
@@ -494,10 +482,6 @@ watch_web_logs() {
         fi
     done
 }
-
-# ==========================================
-# 🔧 ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ==========================================
 
 ds_login() {
     curl -s --connect-timeout 10 --max-time 20 -X POST "http://localhost:5000/webapi/entry.cgi" \
@@ -554,13 +538,14 @@ get_ups_info() {
 }
 
 show_notify_menu() {
-    local s_sys s_pkg s_doc s_ssh s_web s_hlt
+    local s_sys s_pkg s_doc s_ssh s_web s_hlt s_wan
     is_muted "sys"    && s_sys="🔕 ВЫКЛ (/mute_sys)"       || s_sys="🔔 ВКЛ (/mute_sys)"
     is_muted "pkg"    && s_pkg="🔕 ВЫКЛ (/mute_pkg)"       || s_pkg="🔔 ВКЛ (/mute_pkg)"
     is_muted "docker" && s_doc="🔕 ВЫКЛ (/mute_docker)"    || s_doc="🔔 ВКЛ (/mute_docker)"
     is_muted "ssh"    && s_ssh="🔕 ВЫКЛ (/mute_ssh)"       || s_ssh="🔔 ВКЛ (/mute_ssh)"
     is_muted "web"    && s_web="🔕 ВЫКЛ (/mute_web)"       || s_web="🔔 ВКЛ (/mute_web)"
     is_muted "health" && s_hlt="🔕 ВЫКЛ (/mute_health)"    || s_hlt="🔔 ВКЛ (/mute_health)"
+    is_muted "wan"    && s_wan="🔕 ВЫКЛ (/mute_wan)"       || s_wan="🔔 ВКЛ (/mute_wan)"
 
     send_msg "🔔 <b>Управление уведомлениями:</b>
 
@@ -569,9 +554,9 @@ show_notify_menu() {
 🐳 Docker события: $s_doc
 🔌 Входы по SSH: $s_ssh
 🌐 Входы в DSM (Web): $s_web
-🔋 UPS / Диски / Темп / SSL: $s_hlt" "$KB_MAIN"
+🔋 UPS / Диски / Темп / SSL: $s_hlt
+🌍 Смена WAN IP: $s_wan" "$KB_MAIN"
 }
-
 
 COMPOSE_LIST_FILE="/tmp/syno_compose_list.txt"
 
@@ -631,7 +616,6 @@ run_compose_update() {
     fi
     return "$rc"
 }
-
 
 DS_TASK_MAP="/tmp/syno_ds_tasks.txt"
 
@@ -756,7 +740,6 @@ check_ssl_certs() {
     send_msg "$msg" "$KB_SYSTEM"
 }
 
-
 HB_MAP_FILE="/tmp/syno_hb_tasks.txt"
 SCHED_MAP_FILE="/tmp/syno_sched_tasks.txt"
 
@@ -832,116 +815,186 @@ show_scheduler_tasks() {
     send_msg "$msg" "$KB_AUTO"
 }
 
-
-# ==========================================
-# 🛡 WIREGUARD DOCKER CLIENT MODULE
-# ==========================================
-
-detect_wg_dir() {
-    # 1. Явно заданный путь в /etc/synobot.conf
-    if [ -n "$WG_DIR" ]; then
-        echo "$WG_DIR"
+detect_awg_dir() {
+    if [ -n "$AWG_DIR" ]; then
+        echo "$AWG_DIR"
         return 0
     fi
-    # 2. Если контейнер wireguard уже существует — берем его реальный том /config
-    if command -v docker >/dev/null 2>&1 && docker inspect "$WG_CONTAINER" >/dev/null 2>&1; then
+    if command -v docker >/dev/null 2>&1 && docker inspect "$AWG_CONTAINER" >/dev/null 2>&1; then
         local mnt
-        mnt=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}' "$WG_CONTAINER" 2>/dev/null)
+        mnt=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/config"}}{{.Source}}{{end}}{{end}}' "$AWG_CONTAINER" 2>/dev/null)
         if [ -n "$mnt" ]; then
             echo "$mnt"
             return 0
         fi
     fi
-    # 3. Автопоиск папки docker на всех томах (/volume*/docker)
     local d
     for d in /volume*/docker; do
         if [ -d "$d" ]; then
-            echo "${d}/wireguard"
+            echo "${d}/amneziawg"
             return 0
         fi
     done
-    # 4. Фолбэк
-    echo "/volume1/docker/wireguard"
+    echo "/volume1/docker/amneziawg"
 }
 
-wg_apply_routes_and_nat() {
+awg_apply_routes_and_nat() {
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
-    if ! ip link show wg0 >/dev/null 2>&1; then
+    sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1
+    local i=0
+    while [ "$i" -lt 10 ]; do
+        ip link show "$AWG_IFACE" >/dev/null 2>&1 && break
+        sleep 1
+        i=$((i + 1))
+    done
+    if ! ip link show "$AWG_IFACE" >/dev/null 2>&1; then
         return 1
     fi
-    if [ -s "$WG_ROUTES_FILE" ]; then
+    if [ -s "$AWG_ROUTES_FILE" ]; then
         while read -r cidr; do
             [ -z "$cidr" ] && continue
-            ip route replace "$cidr" dev wg0 2>/dev/null
-        done < "$WG_ROUTES_FILE"
+            ip route replace "$cidr" dev "$AWG_IFACE" 2>/dev/null
+        done < "$AWG_ROUTES_FILE"
     fi
-    if [ -f "$WG_NAT_FLAG" ]; then
-        iptables -t nat -C POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o wg0 -j MASQUERADE
-        iptables -C FORWARD -i wg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -i wg0 -j ACCEPT
-        iptables -C FORWARD -o wg0 -j ACCEPT 2>/dev/null || iptables -A FORWARD -o wg0 -j ACCEPT
+    if [ -f "$AWG_NAT_FLAG" ]; then
+        iptables -t nat -C POSTROUTING -o "$AWG_IFACE" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -o "$AWG_IFACE" -j MASQUERADE
+        iptables -C FORWARD -i "$AWG_IFACE" -j ACCEPT 2>/dev/null || iptables -A FORWARD -i "$AWG_IFACE" -j ACCEPT
+        iptables -C FORWARD -o "$AWG_IFACE" -j ACCEPT 2>/dev/null || iptables -A FORWARD -o "$AWG_IFACE" -j ACCEPT
     fi
 }
 
-wg_install_container() {
+awg_install_container() {
     if ! command -v docker >/dev/null 2>&1; then
         send_msg "❌ Docker (Container Manager) не установлен на NAS." "$KB_AUTO"
         return 1
     fi
     local target_dir
-    target_dir=$(detect_wg_dir)
-    mkdir -p "$target_dir/wg_confs"
+    target_dir=$(detect_awg_dir)
+    mkdir -p "$target_dir/awg_confs" "$target_dir/build"
 
-    # Создаем /dev/net/tun при необходимости
     if [ ! -c /dev/net/tun ]; then
         mkdir -p /dev/net
         mknod /dev/net/tun c 10 200 2>/dev/null
         chmod 600 /dev/net/tun 2>/dev/null
     fi
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
+    sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1
 
-    send_msg "⏳ <b>Устанавливаю контейнер WireGuard...</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n'"<i>(Скачивание образа может занять 1–2 минуты)</i>" "$KB_AUTO"
+    cat <<'DOCKEREOF' > "$target_dir/build/Dockerfile"
+FROM golang:alpine AS go-builder
+RUN apk add --no-cache git make
+RUN git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-go.git /src && \
+    cd /src && \
+    go build -v -o /amneziawg-go .
+
+FROM alpine:3.20 AS tools-builder
+RUN apk add --no-cache git build-base linux-headers
+RUN git clone --depth 1 https://github.com/amnezia-vpn/amneziawg-tools.git /src && \
+    cd /src/src && \
+    make && \
+    make WITH_WGQUICK=yes WITH_SYSTEMDUNITS=no PREFIX=/usr DESTDIR=/out install
+
+FROM alpine:3.20
+RUN apk add --no-cache bash iproute2 iptables iptables-legacy openresolv iputils && \
+    for bin in iptables iptables-save iptables-restore ip6tables ip6tables-save ip6tables-restore; do \
+        leg=$(command -v "${bin}-legacy" || true); \
+        cur=$(command -v "$bin" || true); \
+        [ -n "$leg" ] && [ -n "$cur" ] && ln -sf "$leg" "$cur"; \
+    done
+COPY --from=go-builder /amneziawg-go /usr/bin/amneziawg-go
+COPY --from=tools-builder /out/usr/bin/awg /usr/bin/awg
+COPY --from=tools-builder /out/usr/bin/awg-quick /usr/bin/awg-quick
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /usr/bin/amneziawg-go /usr/bin/awg /usr/bin/awg-quick /entrypoint.sh
+ENV WG_QUICK_USERSPACE_IMPLEMENTATION=amneziawg-go
+ENTRYPOINT ["/entrypoint.sh"]
+DOCKEREOF
+
+    cat <<'ENTRYEOF' > "$target_dir/build/entrypoint.sh"
+#!/bin/bash
+IFACE="${AWG_IFACE:-awg0}"
+CONF="/config/awg_confs/${IFACE}.conf"
+
+cleanup() {
+    echo "Stopping ${IFACE}..."
+    [ -f "$CONF" ] && awg-quick down "$CONF" 2>/dev/null
+    ip link del "$IFACE" 2>/dev/null || true
+    rm -f "/var/run/amneziawg/${IFACE}.sock" "/var/run/wireguard/${IFACE}.sock" 2>/dev/null || true
+    exit 0
+}
+trap cleanup SIGTERM SIGINT
+
+ip link del "$IFACE" 2>/dev/null || true
+rm -f "/var/run/amneziawg/${IFACE}.sock" "/var/run/wireguard/${IFACE}.sock" 2>/dev/null || true
+
+if [ ! -f "$CONF" ]; then
+    echo "Config $CONF not found. Waiting for .conf upload..."
+    tail -f /dev/null &
+    wait $!
+    exit 0
+fi
+
+chmod 600 "$CONF"
+echo "Starting AmneziaWG ($CONF)..."
+if ! awg-quick up "$CONF"; then
+    echo "Failed to start awg-quick! Check config."
+    exit 1
+fi
+
+echo "AmneziaWG ${IFACE} is UP."
+awg show
+tail -f /dev/null &
+wait $!
+ENTRYEOF
+    chmod +x "$target_dir/build/entrypoint.sh"
+
+    send_msg "⏳ <b>Собираю и устанавливаю контейнер AmneziaWG (amneziawg-go)...</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n'"<i>(Первая сборка из официальных исходников займет 2–4 минуты)</i>" "$KB_AUTO"
 
     (
-        local out
-        docker rm -f "$WG_CONTAINER" >/dev/null 2>&1
+        local out rc
+        out=$(docker build -t synobot-amneziawg:latest "$target_dir/build" 2>&1)
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+            send_msg "🔴 <b>Ошибка сборки образа AmneziaWG:</b>"$'\n'"<code>$(html_escape "${out: -2500}")</code>" "$KB_AUTO"
+            exit 1
+        fi
+
+        docker rm -f "$AWG_CONTAINER" >/dev/null 2>&1
         out=$(docker run -d \
-            --name="$WG_CONTAINER" \
+            --name="$AWG_CONTAINER" \
             --net=host \
             --cap-add=NET_ADMIN \
             --cap-add=SYS_MODULE \
-            -e PUID=0 \
-            -e PGID=0 \
+            --device=/dev/net/tun:/dev/net/tun \
             -e TZ=Europe/Moscow \
+            -e AWG_IFACE="$AWG_IFACE" \
             -v "$target_dir:/config" \
-            -v /lib/modules:/lib/modules:ro \
-            --sysctl="net.ipv4.conf.all.src_valid_mark=1" \
             --restart unless-stopped \
-            lscr.io/linuxserver/wireguard:latest 2>&1)
-        local rc=$?
+            synobot-amneziawg:latest 2>&1)
+        rc=$?
         if [ "$rc" -eq 0 ]; then
-            sleep 4
-            wg_apply_routes_and_nat
-            if [ -f "$target_dir/wg_confs/wg0.conf" ]; then
-                send_msg "✅ <b>WireGuard установлен и запущен!</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n'"Проверить статус: /wg_status" "$KB_AUTO"
+            if [ -f "$target_dir/awg_confs/${AWG_IFACE}.conf" ]; then
+                awg_apply_routes_and_nat
+                send_msg "✅ <b>AmneziaWG установлен и запущен!</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n'"Проверить статус: /awg_status" "$KB_AUTO"
             else
-                send_msg "✅ <b>Контейнер WireGuard установлен!</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n\n'"📎 <b>Теперь просто отправьте мне файл <code>.conf</code> прямо в этот чат</b> — я положу его в <code>wg0.conf</code> и запущу туннель." "$KB_AUTO"
+                send_msg "✅ <b>Контейнер AmneziaWG установлен!</b>"$'\n'"📁 Папка: <code>$(html_escape "$target_dir")</code>"$'\n\n'"📎 <b>Теперь просто отправьте мне файл <code>.conf</code> прямо в этот чат</b> — я положу его в <code>${AWG_IFACE}.conf</code> и запущу туннель." "$KB_AUTO"
             fi
         else
-            send_msg "🔴 <b>Ошибка установки WireGuard:</b>"$'\n'"<code>$(html_escape "${out: -2500}")</code>" "$KB_AUTO"
+            send_msg "🔴 <b>Ошибка запуска AmneziaWG:</b>"$'\n'"<code>$(html_escape "${out: -2500}")</code>" "$KB_AUTO"
         fi
     ) &
 }
 
-show_wg_menu() {
+show_awg_menu() {
     local target_dir c_state cfg_st nat_st routes_txt
-    target_dir=$(detect_wg_dir)
+    target_dir=$(detect_awg_dir)
 
     if ! command -v docker >/dev/null 2>&1; then
         send_msg "❌ Docker не установлен." "$KB_AUTO"
         return 1
     fi
 
-    c_state=$(docker inspect -f '{{.State.Status}}' "$WG_CONTAINER" 2>/dev/null)
+    c_state=$(docker inspect -f '{{.State.Status}}' "$AWG_CONTAINER" 2>/dev/null)
     if [ "$c_state" == "running" ]; then
         c_state="🟢 Запущен"
     elif [ -n "$c_state" ]; then
@@ -950,24 +1003,24 @@ show_wg_menu() {
         c_state="⚪️ Не установлен"
     fi
 
-    [ -f "$target_dir/wg_confs/wg0.conf" ] && cfg_st="✅ Загружен (wg0.conf)" || cfg_st="❌ Нет конфига"
-    if [ -f "$WG_NAT_FLAG" ]; then
-        nat_st="🟢 ВКЛ (/wg_nat_off)"
+    [ -f "$target_dir/awg_confs/${AWG_IFACE}.conf" ] && cfg_st="✅ Загружен (${AWG_IFACE}.conf)" || cfg_st="❌ Нет конфига"
+    if [ -f "$AWG_NAT_FLAG" ]; then
+        nat_st="🟢 ВКЛ (/awg_nat_off)"
     else
-        nat_st="⚪️ ВЫКЛ (/wg_nat_on)"
+        nat_st="⚪️ ВЫКЛ (/awg_nat_on)"
     fi
 
     routes_txt=""
-    if [ -s "$WG_ROUTES_FILE" ]; then
+    if [ -s "$AWG_ROUTES_FILE" ]; then
         while read -r r; do
             [ -z "$r" ] && continue
             routes_txt="${routes_txt}"$'\n'"   • <code>$r</code>"
-        done < "$WG_ROUTES_FILE"
+        done < "$AWG_ROUTES_FILE"
     else
         routes_txt=$'\n'"   (нет доп. маршрутов)"
     fi
 
-    send_msg "🛡 <b>WireGuard Клиент (Docker host)</b>
+    send_msg "🛡 <b>AmneziaWG Клиент (Docker host / $AWG_IFACE)</b>
 
 📊 Контейнер: <b>$c_state</b>
 📄 Конфиг: $cfg_st
@@ -976,15 +1029,15 @@ show_wg_menu() {
 🗺 Доп. маршруты:$routes_txt
 
 <b>Управление:</b>
-🔍 Статус и трафик: /wg_status
-▶️ Старт: /wg_start | ⏹ Стоп: /wg_stop | 🔄 Рестарт: /wg_restart
-🛠 Установить / пересоздать: /wg_install
+🔍 Статус и трафик: /awg_status
+▶️ Старт: /awg_start | ⏹ Стоп: /awg_stop | 🔄 Рестарт: /awg_restart
+🛠 Собрать / установить: /awg_install
 
 <b>Настройка:</b>
 📎 Отправьте <code>.conf</code> файл в чат для загрузки конфига
-📁 Сменить папку: <code>/wg_setdir /volume2/docker/wireguard</code>
-➕ Добавить маршрут: <code>/wg_route_add 192.168.10.0/24</code>
-➖ Удалить маршрут: <code>/wg_route_del 192.168.10.0/24</code>" "$KB_AUTO"
+📁 Сменить папку: <code>/awg_setdir /volume2/docker/amneziawg</code>
+➕ Добавить маршрут: <code>/awg_route_add 192.168.10.0/24</code>
+➖ Удалить маршрут: <code>/awg_route_del 192.168.10.0/24</code>" "$KB_AUTO"
 }
 
 show_ping_menu() {
@@ -1005,7 +1058,6 @@ show_ping_menu() {
     send_msg "$msg" "$KB_SYSTEM"
 }
 
-# Запуск фоновых мониторов
 watch_sys_logs &
 watch_pkg_logs &
 watch_docker_logs &
@@ -1014,12 +1066,10 @@ watch_web_logs &
 watch_folder_daemon &
 watch_health_daemon &
 
+( sleep 5; awg_apply_routes_and_nat ) &
 echo "🚀 Бот запущен (PID: $$)..."
 send_msg "✅ <b>SynoBot v2.4 запущен!</b>"$'\n'"Привет, Босс." "$KB_MAIN"
 
-# ==========================================
-# 🔁 ГЛАВНЫЙ ЦИКЛ ОПРОСА
-# ==========================================
 while true; do
     UPDATES=$(curl -s --connect-timeout 10 --max-time 40 "$URL/getUpdates?offset=$OFFSET&timeout=30")
 
@@ -1036,7 +1086,6 @@ while true; do
 
         [ "$CHAT_ID" != "$ADMIN_ID" ] && continue
 
-        # --- ПРИЕМ .TORRENT ФАЙЛОВ ---
         if [ -n "$DOC_ID" ] && [[ "$DOC_NAME" == *.torrent ]]; then
             send_action
             send_msg "⏳ Загружаю торрент <code>$(html_escape "$DOC_NAME")</code> в Download Station..." ""
@@ -1069,23 +1118,21 @@ while true; do
             continue
         fi
 
-        # --- ПРИЕМ WIREGUARD .CONF ФАЙЛОВ ---
         if [ -n "$DOC_ID" ] && [[ "$DOC_NAME" == *.conf ]]; then
             send_action
-            local_wg_dir=$(detect_wg_dir)
-            mkdir -p "$local_wg_dir/wg_confs"
+            local_awg_dir=$(detect_awg_dir)
+            mkdir -p "$local_awg_dir/awg_confs"
             FILE_PATH=$(curl -s --connect-timeout 10 --max-time 20 "$URL/getFile?file_id=$DOC_ID" | jq -r '.result.file_path // empty')
             if [ -n "$FILE_PATH" ]; then
-                curl -s --connect-timeout 10 --max-time 30 "$FILE_URL/$FILE_PATH" -o "$local_wg_dir/wg_confs/wg0.conf"
-                sed -i 's/\r$//' "$local_wg_dir/wg_confs/wg0.conf"
-                chmod 600 "$local_wg_dir/wg_confs/wg0.conf"
-                if command -v docker >/dev/null 2>&1 && docker inspect "$WG_CONTAINER" >/dev/null 2>&1; then
-                    docker restart "$WG_CONTAINER" >/dev/null 2>&1
-                    sleep 3
-                    wg_apply_routes_and_nat
-                    send_msg "✅ <b>Конфиг WireGuard загружен и применен!</b>"$'\n'"📄 Файл: <code>$(html_escape "$DOC_NAME")</code> ➔ <code>wg0.conf</code>"$'\n'"📁 Папка: <code>$(html_escape "$local_wg_dir/wg_confs")</code>"$'\n'"Проверить туннель: /wg_status" "$KB_AUTO"
+                curl -s --connect-timeout 10 --max-time 30 "$FILE_URL/$FILE_PATH" -o "$local_awg_dir/awg_confs/${AWG_IFACE}.conf"
+                sed -i 's/\r$//' "$local_awg_dir/awg_confs/${AWG_IFACE}.conf"
+                chmod 600 "$local_awg_dir/awg_confs/${AWG_IFACE}.conf"
+                if command -v docker >/dev/null 2>&1 && docker inspect "$AWG_CONTAINER" >/dev/null 2>&1; then
+                    docker restart "$AWG_CONTAINER" >/dev/null 2>&1
+                    awg_apply_routes_and_nat
+                    send_msg "✅ <b>Конфиг AmneziaWG загружен и применен!</b>"$'\n'"📄 Файл: <code>$(html_escape "$DOC_NAME")</code> ➔ <code>${AWG_IFACE}.conf</code>"$'\n'"📁 Папка: <code>$(html_escape "$local_awg_dir/awg_confs")</code>"$'\n'"Проверить туннель: /awg_status" "$KB_AUTO"
                 else
-                    send_msg "✅ <b>Конфиг сохранен в <code>$(html_escape "$local_wg_dir/wg_confs/wg0.conf")</code>!</b>"$'\n'"Контейнер еще не установлен — нажмите /wg_install для запуска." "$KB_AUTO"
+                    send_msg "✅ <b>Конфиг сохранен в <code>$(html_escape "$local_awg_dir/awg_confs/${AWG_IFACE}.conf")</code>!</b>"$'\n'"Контейнер еще не установлен — нажмите /awg_install для сборки и запуска." "$KB_AUTO"
                 fi
             else
                 send_msg "❌ Не удалось скачать <code>.conf</code> файл из Telegram." "$KB_AUTO"
@@ -1095,7 +1142,6 @@ while true; do
 
         [ -z "$TEXT" ] && continue
 
-        # --- ПОДТВЕРЖДЕНИЕ ПЕРЕЗАГРУЗКИ ---
         if [ -f /tmp/syno_reboot.lock ]; then
             EXPECTED_CODE=$(cat /tmp/syno_reboot.lock)
             rm -f /tmp/syno_reboot.lock
@@ -1130,7 +1176,7 @@ while true; do
             /mute_*)
                 M_KEY="${TEXT#"/mute_"}"
                 case "$M_KEY" in
-                    sys|pkg|docker|ssh|web|health)
+                    sys|pkg|docker|ssh|web|health|wan)
                         if is_muted "$M_KEY"; then
                             rm -f "$MUTE_DIR/$M_KEY.muted"
                         else
@@ -1216,7 +1262,7 @@ ${HDD_TEMPS%|}"
 
             "/ip" | "🌐 Сеть")
                 send_action
-                EXT_IP=$(curl -s --connect-timeout 5 -4 https://api.ipify.org)
+                EXT_IP=$(curl -s --connect-timeout 5 -4 --resolve api.ipify.org:443:172.67.74.152 https://api.ipify.org)
 
                 DNS_SERVERS=$(grep "^nameserver" /etc/resolv.conf 2>/dev/null | awk '{print $2}' | paste -sd ", " -)
                 [ -z "$DNS_SERVERS" ] && DNS_SERVERS="Не задан"
@@ -1378,86 +1424,98 @@ Health Status: <b>${HEALTH:-N/A}</b>
                 send_msg "$S_MSG" "$KB_AUTO"
                 ;;
 
-            "🛡 WireGuard" | "/wg")
+            "🛡 AmneziaWG" | "🛡 WireGuard" | "/awg" | "/wg")
                 send_action
-                show_wg_menu
+                show_awg_menu
                 ;;
 
-            "/wg_install")
+            "/awg_install" | "/wg_install")
                 send_action
-                wg_install_container
+                awg_install_container
                 ;;
 
-            "/wg_start")
+            "/awg_start" | "/wg_start")
                 send_action
-                docker start "$WG_CONTAINER" >/dev/null 2>&1 && sleep 3 && wg_apply_routes_and_nat && send_msg "▶️ <b>WireGuard запущен!</b>" "$KB_AUTO" || send_msg "❌ Не удалось запустить контейнер $WG_CONTAINER." "$KB_AUTO"
-                ;;
-
-            "/wg_stop")
-                send_action
-                docker stop "$WG_CONTAINER" >/dev/null 2>&1 && send_msg "⏹ <b>WireGuard остановлен.</b>" "$KB_AUTO" || send_msg "❌ Ошибка остановки $WG_CONTAINER." "$KB_AUTO"
-                ;;
-
-            "/wg_restart")
-                send_action
-                docker restart "$WG_CONTAINER" >/dev/null 2>&1 && sleep 3 && wg_apply_routes_and_nat && send_msg "🔄 <b>WireGuard перезапущен!</b>" "$KB_AUTO" || send_msg "❌ Ошибка перезапуска $WG_CONTAINER." "$KB_AUTO"
-                ;;
-
-            "/wg_status")
-                send_action
-                WG_OUT=$(docker exec "$WG_CONTAINER" wg show 2>/dev/null || wg show 2>/dev/null)
-                [ -z "$WG_OUT" ] && WG_OUT="(интерфейс wg0 не активен)"
-                WG_ROUTES=$(ip route show dev wg0 2>/dev/null)
-                [ -z "$WG_ROUTES" ] && WG_ROUTES="(нет)"
-                CUR_IP=$(curl -s --connect-timeout 5 -4 https://api.ipify.org)
-                send_msg "🔍 <b>Статус WireGuard:</b>"$'\n'"🌍 Текущий WAN IP: <code>${CUR_IP:-N/A}</code>"$'\n\n'"<code>$(html_escape "$WG_OUT")</code>"$'\n\n'"🗺 <b>Маршруты wg0:</b>"$'\n'"<code>$(html_escape "$WG_ROUTES")</code>" "$KB_AUTO"
-                ;;
-
-            "/wg_setdir "*)
-                NEW_WG_DIR="${TEXT#"/wg_setdir "}"
-                NEW_WG_DIR="${NEW_WG_DIR%/}"
-                if [[ "$NEW_WG_DIR" == /* ]]; then
-                    mkdir -p "$NEW_WG_DIR/wg_confs"
-                    sed -i '/^WG_DIR=/d' "$CONFIG_FILE"
-                    echo "WG_DIR=\"$NEW_WG_DIR\"" >> "$CONFIG_FILE"
-                    WG_DIR="$NEW_WG_DIR"
-                    send_msg "✅ <b>Папка WireGuard обновлена:</b>"$'\n'"<code>$(html_escape "$WG_DIR")</code>"$'\n'"<i>(Если контейнер уже был создан со старым путем, нажмите /wg_install для пересоздания)</i>" "$KB_AUTO"
+                if docker start "$AWG_CONTAINER" >/dev/null 2>&1; then
+                    awg_apply_routes_and_nat
+                    send_msg "▶️ <b>AmneziaWG запущен!</b>" "$KB_AUTO"
                 else
-                    send_msg "❌ Укажите полный путь (например: <code>/volume2/docker/wireguard</code>)." "$KB_AUTO"
+                    send_msg "❌ Не удалось запустить контейнер $AWG_CONTAINER." "$KB_AUTO"
                 fi
                 ;;
 
-            "/wg_route_add "*)
-                NEW_CIDR=$(echo "${TEXT#"/wg_route_add "}" | xargs)
+            "/awg_stop" | "/wg_stop")
+                send_action
+                docker stop "$AWG_CONTAINER" >/dev/null 2>&1 && send_msg "⏹ <b>AmneziaWG остановлен.</b>" "$KB_AUTO" || send_msg "❌ Ошибка остановки $AWG_CONTAINER." "$KB_AUTO"
+                ;;
+
+            "/awg_restart" | "/wg_restart")
+                send_action
+                if docker restart "$AWG_CONTAINER" >/dev/null 2>&1; then
+                    awg_apply_routes_and_nat
+                    send_msg "🔄 <b>AmneziaWG перезапущен!</b>" "$KB_AUTO"
+                else
+                    send_msg "❌ Ошибка перезапуска $AWG_CONTAINER." "$KB_AUTO"
+                fi
+                ;;
+
+            "/awg_status" | "/wg_status")
+                send_action
+                AWG_OUT=$(docker exec "$AWG_CONTAINER" awg show 2>/dev/null || awg show 2>/dev/null)
+                [ -z "$AWG_OUT" ] && AWG_OUT="(интерфейс $AWG_IFACE не активен)"
+                AWG_ROUTES=$(ip route show dev "$AWG_IFACE" 2>/dev/null)
+                [ -z "$AWG_ROUTES" ] && AWG_ROUTES="(нет)"
+                CUR_IP=$(curl -s --connect-timeout 5 -4 --resolve api.ipify.org:443:172.67.74.152 https://api.ipify.org)
+                send_msg "🔍 <b>Статус AmneziaWG ($AWG_IFACE):</b>"$'\n'"🌍 Текущий WAN IP: <code>${CUR_IP:-N/A}</code>"$'\n\n'"<code>$(html_escape "$AWG_OUT")</code>"$'\n\n'"🗺 <b>Маршруты $AWG_IFACE:</b>"$'\n'"<code>$(html_escape "$AWG_ROUTES")</code>" "$KB_AUTO"
+                ;;
+
+            "/awg_setdir "* | "/wg_setdir "*)
+                NEW_AWG_DIR="${TEXT#*" "}"
+                NEW_AWG_DIR="${NEW_AWG_DIR%/}"
+                if [[ "$NEW_AWG_DIR" == /* ]]; then
+                    mkdir -p "$NEW_AWG_DIR/awg_confs"
+                    sed -i '/^AWG_DIR=/d' "$CONFIG_FILE"
+                    echo "AWG_DIR=\"$NEW_AWG_DIR\"" >> "$CONFIG_FILE"
+                    AWG_DIR="$NEW_AWG_DIR"
+                    send_msg "✅ <b>Папка AmneziaWG обновлена:</b>"$'\n'"<code>$(html_escape "$AWG_DIR")</code>"$'\n'"<i>(Если контейнер уже был создан со старым путем, нажмите /awg_install для пересоздания)</i>" "$KB_AUTO"
+                else
+                    send_msg "❌ Укажите полный путь (например: <code>/volume2/docker/amneziawg</code>)." "$KB_AUTO"
+                fi
+                ;;
+
+            "/awg_route_add "* | "/wg_route_add "*)
+                NEW_CIDR=$(echo "${TEXT#*" "}" | xargs)
                 if [[ "$NEW_CIDR" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
-                    touch "$WG_ROUTES_FILE"
-                    grep -qx "$NEW_CIDR" "$WG_ROUTES_FILE" || echo "$NEW_CIDR" >> "$WG_ROUTES_FILE"
-                    ip route replace "$NEW_CIDR" dev wg0 2>/dev/null
-                    send_msg "✅ Маршрут <code>$NEW_CIDR</code> ➔ <b>wg0</b> добавлен и сохранен." "$KB_AUTO"
+                    touch "$AWG_ROUTES_FILE"
+                    grep -qx "$NEW_CIDR" "$AWG_ROUTES_FILE" || echo "$NEW_CIDR" >> "$AWG_ROUTES_FILE"
+                    ip route replace "$NEW_CIDR" dev "$AWG_IFACE" 2>/dev/null
+                    send_msg "✅ Маршрут <code>$NEW_CIDR</code> ➔ <b>$AWG_IFACE</b> добавлен и сохранен." "$KB_AUTO"
                 else
-                    send_msg "❌ Некорректный формат. Пример: <code>/wg_route_add 192.168.10.0/24</code>" "$KB_AUTO"
+                    send_msg "❌ Некорректный формат. Пример: <code>/awg_route_add 192.168.10.0/24</code>" "$KB_AUTO"
                 fi
                 ;;
 
-            "/wg_route_del "*)
-                DEL_CIDR=$(echo "${TEXT#"/wg_route_del "}" | xargs)
-                if [ -f "$WG_ROUTES_FILE" ]; then
-                    grep -vx "$DEL_CIDR" "$WG_ROUTES_FILE" > "${WG_ROUTES_FILE}.tmp" && mv "${WG_ROUTES_FILE}.tmp" "$WG_ROUTES_FILE"
+            "/awg_route_del "* | "/wg_route_del "*)
+                DEL_CIDR=$(echo "${TEXT#*" "}" | xargs)
+                if [ -f "$AWG_ROUTES_FILE" ]; then
+                    grep -vx "$DEL_CIDR" "$AWG_ROUTES_FILE" > "${AWG_ROUTES_FILE}.tmp" && mv "${AWG_ROUTES_FILE}.tmp" "$AWG_ROUTES_FILE"
                 fi
-                ip route del "$DEL_CIDR" dev wg0 2>/dev/null
+                ip route del "$DEL_CIDR" dev "$AWG_IFACE" 2>/dev/null
                 send_msg "🗑 Маршрут <code>$(html_escape "$DEL_CIDR")</code> удален." "$KB_AUTO"
                 ;;
 
-            "/wg_nat_on")
-                touch "$WG_NAT_FLAG"
-                wg_apply_routes_and_nat
-                send_msg "✅ <b>NAT (MASQUERADE) на wg0 включен!</b>" "$KB_AUTO"
+            "/awg_nat_on" | "/wg_nat_on")
+                touch "$AWG_NAT_FLAG"
+                awg_apply_routes_and_nat
+                send_msg "✅ <b>NAT (MASQUERADE) на $AWG_IFACE включен!</b>" "$KB_AUTO"
                 ;;
 
-            "/wg_nat_off")
-                rm -f "$WG_NAT_FLAG"
-                while iptables -t nat -D POSTROUTING -o wg0 -j MASQUERADE 2>/dev/null; do :; done
-                send_msg "⚪️ <b>NAT (MASQUERADE) на wg0 выключен.</b>" "$KB_AUTO"
+            "/awg_nat_off" | "/wg_nat_off")
+                rm -f "$AWG_NAT_FLAG"
+                while iptables -t nat -D POSTROUTING -o "$AWG_IFACE" -j MASQUERADE 2>/dev/null; do :; done
+                while iptables -D FORWARD -i "$AWG_IFACE" -j ACCEPT 2>/dev/null; do :; done
+                while iptables -D FORWARD -o "$AWG_IFACE" -j ACCEPT 2>/dev/null; do :; done
+                send_msg "⚪️ <b>NAT (MASQUERADE) на $AWG_IFACE выключен.</b>" "$KB_AUTO"
                 ;;
 
             "📡 Ping Watchdog" | "/ping")
@@ -1487,7 +1545,6 @@ Health Status: <b>${HEALTH:-N/A}</b>
                     send_msg "🗑 Узел <code>$(html_escape "$P_DEL")</code> удален из Ping Watchdog." "$KB_SYSTEM"
                 fi
                 ;;
-
 
             "/compose" | "🔄 Обновить Compose")
                 send_action
@@ -1537,7 +1594,6 @@ Health Status: <b>${HEALTH:-N/A}</b>
                     ( run_compose_update "$proj" "$wdir" "$cfile" ) &
                 fi
                 ;;
-
 
             /logs_*)
                 send_action
@@ -1681,7 +1737,6 @@ Health Status: <b>${HEALTH:-N/A}</b>
                 send_msg "🚀 <b>Задача Планировщика #$SC_ID запущена в фоне!</b>" "$KB_AUTO"
                 ;;
 
-
             "🗑 Корзины" | "/recycle")
                 send_action
                 R_MSG="🗑 <b>Сетевые корзины (#recycle):</b>"
@@ -1765,7 +1820,7 @@ Health Status: <b>${HEALTH:-N/A}</b>
                     send_action
                     TMP_UP="/tmp/synobot_update.sh"
                     if curl -fsSL --connect-timeout 10 --max-time 30 "$BOT_REPO_URL" -o "$TMP_UP"; then
-                        sed -i 's/\r$//' \"$TMP_UP\"
+                        sed -i 's/\r$//' "$TMP_UP"
                         if bash -n "$TMP_UP" 2>/dev/null; then
                             cp "$TMP_UP" "$SCRIPT_PATH"
                             chmod +x "$SCRIPT_PATH"
@@ -1843,7 +1898,6 @@ Health Status: <b>${HEALTH:-N/A}</b>
                 if [ -f "/etc/synoautoblock.db" ]; then
                     BANNED_LIST=$(sqlite3 /etc/synoautoblock.db "SELECT IP FROM AutoBlockIP;" 2>/dev/null)
                     sqlite3 /etc/synoautoblock.db "DELETE FROM AutoBlockIP;" >/dev/null 2>&1
-                    # Точечно удаляем только правила DROP для забаненных IP, не снося весь файрвол DSM
                     while read -r bip; do
                         [ -z "$bip" ] && continue
                         while iptables -D INPUT -s "$bip" -j DROP 2>/dev/null; do :; done
@@ -2235,5 +2289,4 @@ $WEB_USERS" "$KB_SYSTEM"
     LAST_ID=$(echo "$UPDATES" | jq -r '.result[-1].update_id // empty')
     [ -n "$LAST_ID" ] && OFFSET=$((LAST_ID + 1))
 done
-
 
